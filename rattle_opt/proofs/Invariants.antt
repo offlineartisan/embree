@@ -1,0 +1,27 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.embree_base.specs use prefix_sum_buckets
+from Rattle.embree_bridge.crate.given use
+    embree_rattle_prefix_skip_opt-given, embree_rattle_prefix_sum_base-given
+from std.Path use ◌≡◌
+
+abbrev pub embree_rattle_prefix_sum_base {𝓁} : embree_rattle_prefix_sum_base-given {𝓁, _}
+embree_rattle_prefix_sum_base = record {
+  loop-i = λ now.
+    (now.i ≤ 256)
+    × (now.sum ≡ prefix_sum_buckets now.counts.now now.i)
+    × (now.sum < 4294967296);
+  loop-i-measure = λ now. 256 - now.i;
+}
+
+abbrev pub embree_rattle_prefix_skip_opt {𝓁} : embree_rattle_prefix_skip_opt-given {𝓁, _}
+embree_rattle_prefix_skip_opt = record {
+  loop-i = λ now.
+    (now.i ≤ 256)
+    × (now.sum ≡ prefix_sum_buckets now.counts.now now.i)
+    × (now.sum < 4294967296);
+  loop-i-measure = λ now. 256 - now.i;
+}

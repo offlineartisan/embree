@@ -1,0 +1,43 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.dsp_core.specs.Lemmas.IntSimdLanes use get_elem_to_get_or
+from Rattle.embree_base.specs use prefix_sum_buckets
+from Rattle.embree_base.specs.Lemmas use sum_upto_step
+from Rattle.embree_bridge.crate.needs use
+    embree_rattle_prefix_skip_opt-loop-i-preserved-goal,
+    embree_rattle_prefix_sum_base-loop-i-preserved-goal
+from native.List use get_or
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, sum_upto_step)
+
+pub embree_rattle_prefix_sum_base-loop-i-preserved {𝓁} : embree_rattle_prefix_sum_base-loop-i-preserved-goal {𝓁}
+embree_rattle_prefix_sum_base-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let hval : get_or known.args.counts.now known.loop-i.i 0 ≡ known.element-counts.value =
+        sym (get_elem_to_get_or known.args.counts.now known.loop-i.i known.element-counts.value known.element-counts.is) in
+    let hsum : known.sum.result ≡ prefix_sum_buckets known.args.counts.now known.i.result =
+        known.sum.is
+        ∙ grind (inv.1, hval)
+        ∙ sym (sum_upto_step (λ j. get_or known.args.counts.now j 0) known.loop-i.i)
+        ∙ ap (prefix_sum_buckets known.args.counts.now) (sym known.i.is) in
+    (grind (inv.0, known.loop-i-test.is, known.i.is),
+     hsum,
+     grind (known.if-sum-ge4294967296.is))
+
+pub embree_rattle_prefix_skip_opt-loop-i-preserved {𝓁} : embree_rattle_prefix_skip_opt-loop-i-preserved-goal {𝓁}
+embree_rattle_prefix_skip_opt-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let hval : get_or known.args.counts.now known.loop-i.i 0 ≡ known.element-counts.value =
+        sym (get_elem_to_get_or known.args.counts.now known.loop-i.i known.element-counts.value known.element-counts.is) in
+    let hsum : known.sum.result ≡ prefix_sum_buckets known.args.counts.now known.i.result =
+        known.sum.is
+        ∙ grind (inv.1, hval)
+        ∙ sym (sum_upto_step (λ j. get_or known.args.counts.now j 0) known.loop-i.i)
+        ∙ ap (prefix_sum_buckets known.args.counts.now) (sym known.i.is) in
+    (grind (inv.0, known.loop-i-test.is, known.i.is),
+     hsum,
+     grind (known.if-sum-ge4294967296.is))

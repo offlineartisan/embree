@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge exporting proved `embree_base` and `embree_opt` kernels for direct C++ FFI parity.
+
+use embree_base::{hist_pass_u32_base, hist_pass_u64_base, prefix_sum_base, scatter_pass_u32_base};
+use embree_opt::{
+    hist_fused_u32_opt, hist_fused_u64_opt, needs_copy_u32_opt, needs_copy_u64_opt, prefix_skip_opt,
+};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn embree_rattle_hist_pass_u32_base(src: &[u32], p: usize, counts: &mut [u32]) -> i32 {
+    if p >= 4 || src.len() >= 4294967296 || counts.len() < 256 {
+        return -1;
+    }
+    hist_pass_u32_base(src, p, counts);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn embree_rattle_hist_pass_u64_base(src: &[u64], p: usize, counts: &mut [u32]) -> i32 {
+    if p >= 8 || src.len() >= 4294967296 || counts.len() < 256 {
+        return -1;
+    }
+    hist_pass_u64_base(src, p, counts);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn embree_rattle_hist_fused_u32_opt(src: &[u32], counts: &mut [u32]) -> i32 {
+    if src.len() >= 4294967296 || counts.len() < 1024 {
+        return -1;
+    }
+    hist_fused_u32_opt(src, counts);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn embree_rattle_hist_fused_u64_opt(src: &[u64], counts: &mut [u32]) -> i32 {
+    if src.len() >= 4294967296 || counts.len() < 2048 {
+        return -1;
+    }
+    hist_fused_u64_opt(src, counts);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn embree_rattle_prefix_sum_base(counts: &[u32], offsets: &mut [u32], total_out: &mut [u32]) -> i32 {
+    if counts.len() < 256 || offsets.len() < 256 || total_out.len() < 1 {
+        return -1;
+    }
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < 256 {
+        sum = sum + (counts[i] as u64);
+        if sum >= 4294967296 {
+            return -2;
+        }
+        i += 1;
+    }
+    total_out[0] = prefix_sum_base(counts, offsets);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn embree_rattle_prefix_skip_opt(counts: &[u32], offsets: &mut [u32], n: u32) -> i32 {
+    if counts.len() < 256 || offsets.len() < 256 {
+        return -1;
+    }
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < 256 {
+        sum = sum + (counts[i] as u64);
+        if sum >= 4294967296 {
+            return -2;
+        }
+        i += 1;
+    }
+    if prefix_skip_opt(counts, offsets, n) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn embree_rattle_needs_copy_u32_opt(s0: u8, s1: u8, s2: u8, s3: u8) -> i32 {
+    if needs_copy_u32_opt(s0 != 0, s1 != 0, s2 != 0, s3 != 0) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn embree_rattle_needs_copy_u64_opt(
+    s0: u8, s1: u8, s2: u8, s3: u8,
+    s4: u8, s5: u8, s6: u8, s7: u8,
+) -> i32 {
+    if needs_copy_u64_opt(
+        s0 != 0, s1 != 0, s2 != 0, s3 != 0,
+        s4 != 0, s5 != 0, s6 != 0, s7 != 0,
+    ) { 1 } else { 0 }
+}

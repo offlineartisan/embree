@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! Baseline Regime A kernels modeling Embree `ParallelRadixSort`:
+//! - 8-bit digit extraction (u32 and u64)
+//! - single-pass per-byte histogram (`tbbRadixIteration0`)
+//! - 256-bucket exclusive prefix sum (`tbbRadixIteration1`)
+//! - disjoint-bucket scatter offset progression (`tbbRadixIteration1`)
+
+ghost { from native.List use get_or };
+
+#[inline(always)]
+pub fn digit_u32(x: u32, p: usize) -> u32
+    requires { p < 4 }
+    ensures val { result ≡ specs.digit p x }
+    ensures bnd { result < 256 }
+{
+    let shift: u32 = (p as u32) * 8;
+    (x >> shift) & 0xFFu32
+}
+
+#[inline(always)]
+pub fn digit_u64(x: u64, p: usize) -> u32
+    requires { p < 8 }
+    ensures val { result ≡ specs.digit p x }
+    ensures bnd { result < 256 }
+{
+    let shift: u32 = (p as u32) * 8;
+    ((x >> shift) & 0xFFu64) as u32
+}
+
+/// Baseline single-byte histogram over `src` for pass `p < 4` (mirrors `tbbRadixIteration0`).
+pub fn hist_pass_u32_base(src: &[u32], p: usize, counts: &mut [u32])
+    requires { p < 4 × length src.now < 4294967296 × 256 ≤ length counts.old }
+    ensures same_len { length counts.new ≡ length counts.old }
+    ensures hist {
+        (b : ℕ) → b < 256 → get_or counts.new b 0 ≡ specs.count_digit p b src.now
+    }
+{
+    let mut j: usize = 0;
+    'zero: while j < 256 {
+        counts[j] = 0;
+        j += 1;
+    }
+    for &x in src {
+        let d = digit_u32(x, p) as usize;
+        counts[d] = counts[d] + 1;
+    }
+}
+
+/// Baseline single-byte histogram over `src: &[u64]` for pass `p < 8`.
+pub fn hist_pass_u64_base(src: &[u64], p: usize, counts: &mut [u32])
+    requires { p < 8 × length src.now < 4294967296 × 256 ≤ length counts.old }
+    ensures same_len { length counts.new ≡ length counts.old }
+    ensures hist {
+        (b : ℕ) → b < 256 → get_or counts.new b 0 ≡ specs.count_digit p b src.now
+    }
+{
+    let mut j: usize = 0;
+    'zero: while j < 256 {
+        counts[j] = 0;
+        j += 1;
+    }
+    for &x in src {
+        let d = digit_u64(x, p) as usize;
+        counts[d] = counts[d] + 1;
+    }
+}
+
+/// Exclusive prefix sum over 256 bucket counts, returning the total count.
+pub fn prefix_sum_base(counts: &[u32], offsets: &mut [u32]) -> u32
+    requires {
+        256 ≤ length counts.now
+        × 256 ≤ length offsets.old
+        × specs.prefix_sum_buckets counts.now 256 < 4294967296
+    }
+    ensures same_len { length offsets.new ≡ length offsets.old }
+    ensures total { result ≡ specs.prefix_sum_buckets counts.now 256 }
+    ensures off {
+        (b : ℕ) → b < 256 → get_or offsets.new b 0 ≡ specs.prefix_sum_buckets counts.now b
+    }
+{
+    let mut sum: u32 = 0;
+    let mut b: usize = 0;
+    'scan: while b < 256 {
+        offsets[b] = sum;
+        sum = sum + counts[b];
+        b += 1;
+    }
+    sum
+}
+
+/// Baseline single-pass stable scatter using precomputed per-bucket start offsets.
+/// Proves zero out-of-bounds writes and exact final offset progression per bucket.
+pub fn scatter_pass_u32_base(
+    src: &[u32],
+    dst: &mut [u32],
+    offsets: &mut [u32],
+    p: usize,
+)
+    requires {
+        p < 4
+        × 256 ≤ length offsets.old
+        × length src.now ≤ length dst.old
+        × length dst.old < 4294967296
+        × ((b : ℕ) → b < 256 →
+            get_or offsets.old b 0 + specs.count_digit p b src.now ≤ length dst.old)
+    }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures off_len { length offsets.new ≡ length offsets.old }
+    ensures off_end {
+        (b : ℕ) → b < 256 →
+            get_or offsets.new b 0 ≡ get_or offsets.old b 0 + specs.count_digit p b src.now
+    }
+{
+    for &x in src {
+        let d = digit_u32(x, p) as usize;
+        let pos = offsets[d] as usize;
+        dst[pos] = x;
+        offsets[d] = offsets[d] + 1;
+    }
+}
+
+#[test]
+fn test_base_hist_and_prefix() {
+    let d0 = digit_u32(0x01020304, 0);
+    let d1 = digit_u32(0x01020304, 1);
+    let d2 = digit_u32(0x01020304, 2);
+    let d3 = digit_u32(0x01020304, 3);
+    assert!(d0 == 0x04);
+    assert!(d1 == 0x03);
+    assert!(d2 == 0x02);
+    assert!(d3 == 0x01);
+    let d7 = digit_u64(0xAABBCCDDEEFF0011, 7);
+    assert!(d7 == 0xAA);
+}

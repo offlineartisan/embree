@@ -1,0 +1,472 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.dsp_core.specs.Lemmas.IntSimdLanes use get_elem_to_get_or
+from Rattle.dsp_core.specs.Lemmas.ScheduleAlgebra use bit_and_two_pow_sub_one
+from Rattle.embree_base.specs.Lemmas use
+    count_digit_le_len, digit_lt_256, digit_mask_eq, prefix_scan_helper, single_bucket_all_eq,
+    slot_inc_other, slot_inc_same, sum_upto_mono, sum_upto_step, zero_slot_step
+from Rattle.embree_opt.crate.needs use
+    hist_fused_u32_opt-loop-x-preserved-goal, hist_fused_u32_opt-overflow_add-counts-2-goal,
+    hist_fused_u32_opt-overflow_add-counts-3-goal, hist_fused_u32_opt-overflow_add-counts-4-goal,
+    hist_fused_u32_opt-overflow_add-counts-goal, hist_fused_u32_opt-zero-preserved-goal,
+    hist_fused_u64_opt-loop-x-preserved-goal, hist_fused_u64_opt-overflow_add-counts-2-goal,
+    hist_fused_u64_opt-overflow_add-counts-3-goal, hist_fused_u64_opt-overflow_add-counts-4-goal,
+    hist_fused_u64_opt-overflow_add-counts-5-goal, hist_fused_u64_opt-overflow_add-counts-6-goal,
+    hist_fused_u64_opt-overflow_add-counts-7-goal, hist_fused_u64_opt-overflow_add-counts-8-goal,
+    hist_fused_u64_opt-overflow_add-counts-goal, hist_fused_u64_opt-zero-preserved-goal,
+    prefix_skip_opt-overflow_add-sum-goal, prefix_skip_opt-scan-preserved-goal
+from Rattle.embree_opt.specs use count_digit, digit, prefix_sum_buckets
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?, get_or, length, length-set, set
+from std.Bool use true
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Shared helper: prove `v + 1 < 2^32` for any fused bucket `q < P` using the loop invariant.
+fused_overflow_helper :
+    (cs src rest : List ℕ) (q d v x : ℕ)
+    → d < 256
+    → d ≡ digit q x
+    → get_or cs (q * 256 + d) 0 ≡ v
+    → get_or cs (q * 256 + d) 0 + count_digit q d (x ∷ rest) ≡ count_digit q d src
+    → length src < 4294967296
+    → (v + 1) < 4294967296
+fused_overflow_helper cs src rest q d v x _ hd hv hinv hlen =
+    let hbe : eqb (digit q x) d ≡ true = (eqb-eq-true_iff (digit q x) d).1 (sym hd) in
+    let hbound : count_digit q d src ≤ length src = count_digit_le_len q d src in
+    grind (hbe, hv, hinv, hbound, hlen)
+
+-- Helper: prove `get_or cs' (p * 256 + b) 0 + count_digit p b rest ≡ count_digit p b src`
+-- when `cs'` is obtained by setting slot `q * 256 + d` to `v + 1`, for `p == q` or `p != q`.
+-- Generalized to keep intermediate lists abstract via `hprev_eq`.
+step_pass_eq :
+    (cs0 cs1 : List ℕ) (q d v p b x : ℕ)
+    → cs1 ≡ set cs0 (q * 256 + d) (v + 1)
+    → q * 256 + d < length cs0
+    → d < 256 → b < 256
+    → p ≢ q
+    → get_or cs1 (p * 256 + b) 0 ≡ get_or cs0 (p * 256 + b) 0
+step_pass_eq cs0 cs1 q d v p b x hcs _ hd hb hne =
+    rw hcs (slot_inc_other cs0 q d v p b hd hb hne)
+
+-- Helper: `get_or (set cs idx (v + 1)) (p * 256 + b) 0 ≡ get_or cs (p * 256 + b) 0` when `idx ≡ q * 256 + d` and `p ≢ q`.
+slot_read_other :
+    (cs : List ℕ) (idx q d v p b : ℕ)
+    → idx ≡ q * 256 + d → d < 256 → b < 256 → p ≢ q
+    → get_or (set cs idx (v + 1)) (p * 256 + b) 0 ≡ get_or cs (p * 256 + b) 0
+slot_read_other cs idx q d v p b hidx hd hb hne =
+    ap (λ z. get_or (set cs z (v + 1)) (p * 256 + b) 0) hidx
+    ∙ slot_inc_other cs q d v p b hd hb hne
+
+-- Helper: reading `get_or` at a slot written by the matching pass, given `idx ≡ q * 256 + d`.
+slot_set_same_step :
+    (cs_cur cs_orig : List ℕ) (idx q d v b x : ℕ) (rest : List ℕ)
+    → idx ≡ q * 256 + d
+    → q * 256 + d < length cs_cur
+    → get_or cs_cur (q * 256 + d) 0 ≡ v
+    → get_or cs_cur (q * 256 + b) 0 ≡ get_or cs_orig (q * 256 + b) 0
+    → d ≡ digit q x
+    → get_or (set cs_cur idx (v + 1)) (q * 256 + b) 0 + count_digit q b rest
+      ≡ get_or cs_orig (q * 256 + b) 0 + count_digit q b (x ∷ rest)
+slot_set_same_step cs_cur cs_orig idx q d v b x rest hidx hlen hv hsame hd =
+    ap (λ z. get_or (set cs_cur z (v + 1)) (q * 256 + b) 0 + count_digit q b rest) hidx
+    ∙ slot_inc_same cs_cur q d v b x rest hlen hv hd
+    ∙ ap (λ z. z + count_digit q b (x ∷ rest)) hsame
+
+pub ruleset default_tactic =
+    (auto, with_elements, with_lists, bit_and_two_pow_sub_one, digit_mask_eq, digit_lt_256, count_digit_le_len, sum_upto_mono, sum_upto_step, single_bucket_all_eq)
+
+-- Zero loop proofs
+pub hist_fused_u32_opt-zero-preserved {𝓁} : hist_fused_u32_opt-zero-preserved-goal {𝓁}
+hist_fused_u32_opt-zero-preserved known =
+    let inv = known.zero.invariant in
+    let hlen : known.zero.j < length known.zero.counts = grind (known.zero-test.is, inv.1, known.requires) in
+    (grind (inv.0, known.zero-test.is, known.j.is),
+     length-set known.zero.counts known.zero.j 0 ∙ inv.1,
+     λ k hk. zero_slot_step known.zero.counts known.zero.j k hlen inv.2 (rw known.j.is at hk))
+
+pub hist_fused_u64_opt-zero-preserved {𝓁} : hist_fused_u64_opt-zero-preserved-goal {𝓁}
+hist_fused_u64_opt-zero-preserved known =
+    let inv = known.zero.invariant in
+    let hlen : known.zero.j < length known.zero.counts = grind (known.zero-test.is, inv.1, known.requires) in
+    (grind (inv.0, known.zero-test.is, known.j.is),
+     length-set known.zero.counts known.zero.j 0 ∙ inv.1,
+     λ k hk. zero_slot_step known.zero.counts known.zero.j k hlen inv.2 (rw known.j.is at hk))
+
+-- Prefix skip proofs
+pub prefix_skip_opt-overflow_add-sum {𝓁} : prefix_skip_opt-overflow_add-sum-goal {𝓁}
+prefix_skip_opt-overflow_add-sum known =
+    let inv = known.scan.invariant in
+    let hval : get_or known.args.counts.now known.scan.b 0 ≡ known.element-counts.value =
+        sym (get_elem_to_get_or known.args.counts.now known.scan.b known.element-counts.value known.element-counts.is) in
+    let hstep : prefix_sum_buckets known.args.counts.now (known.scan.b + 1)
+                ≡ known.scan.sum + known.element-counts.value =
+        sum_upto_step (λ j. get_or known.args.counts.now j 0) known.scan.b ∙ grind (inv.2, hval) in
+    let hmono : prefix_sum_buckets known.args.counts.now (known.scan.b + 1)
+                ≤ prefix_sum_buckets known.args.counts.now 256 =
+        sum_upto_mono (λ j. get_or known.args.counts.now j 0) (known.scan.b + 1) 256 (omega only (known.scan-test.is)) in
+    omega only (hstep, hmono, known.requires)
+
+pub prefix_skip_opt-scan-preserved {𝓁} : prefix_skip_opt-scan-preserved-goal {𝓁}
+prefix_skip_opt-scan-preserved known =
+    let inv = known.scan.invariant in
+    let hlen_o : known.scan.b < length known.scan.offsets = grind (known.requires, inv.1, known.scan-test.is) in
+    let hval : get_or known.args.counts.now known.scan.b 0 ≡ known.element-counts.value =
+        sym (get_elem_to_get_or known.args.counts.now known.scan.b known.element-counts.value known.element-counts.is) in
+    let hsum_next : known.sum.result ≡ prefix_sum_buckets known.args.counts.now known.b.result =
+        known.sum.is
+        ∙ grind (inv.2, hval)
+        ∙ sym (sum_upto_step (λ j. get_or known.args.counts.now j 0) known.scan.b)
+        ∙ ap (prefix_sum_buckets known.args.counts.now) (sym known.b.is) in
+    let hskip : known.if-c-n.skip ≡ true → (j : ℕ) × (j < known.b.result) × (get_or known.args.counts.now j 0 ≡ known.args.n) =
+        λ hs. elim known.if-c-n.branch [
+          inl way ↦ (known.scan.b, omega only (known.b.is), hval ∙ grind (way.if-c-n.is))
+        | inr way ↦
+            let prev = inv.4 (grind (hs, way)) in
+            (prev.0, omega only (prev.1, known.b.is), prev.2)
+        ] in
+    (grind (inv.0, known.scan-test.is, known.b.is),
+     length-set known.scan.offsets known.scan.b known.scan.sum ∙ inv.1,
+     hsum_next,
+     λ k hk. prefix_scan_helper known.args.counts.now known.scan.offsets known.scan.b k known.scan.sum hlen_o inv.2 inv.3 (rw known.b.is at hk),
+     hskip)
+
+-- Fused u32 overflow bounds
+pub hist_fused_u32_opt-overflow_add-counts {𝓁} : hist_fused_u32_opt-overflow_add-counts-goal {𝓁}
+hist_fused_u32_opt-overflow_add-counts known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d0.result < 256 = grind (known.d0.is, known.digit_u32.ensures.bnd) in
+    let hd : known.d0.result ≡ digit 0 known.in-Some.field-0.now = known.d0.is ∙ known.digit_u32.ensures.val in
+    let hv : get_or known.loop-x.counts known.d0.result 0 ≡ known.element-counts.value =
+        sym (get_elem_to_get_or known.loop-x.counts known.d0.result known.element-counts.value known.element-counts.is) in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    let hrow = ap (λ ys. get_or known.loop-x.counts known.d0.result 0 + count_digit 0 known.d0.result ys) (sym hiter)
+               ∙ ap (λ z. get_or known.loop-x.counts z 0 + count_digit 0 known.d0.result known.loop-x.x-iterator) (omega)
+               ∙ inv.1 0 (omega) known.d0.result hd_lt in
+    fused_overflow_helper known.loop-x.counts known.args.src.now known.borrow-next.new 0 known.d0.result known.element-counts.value known.in-Some.field-0.now hd_lt hd
+      (ap (λ z. get_or known.loop-x.counts z 0) (omega) ∙ hv)
+      (ap (λ z. get_or known.loop-x.counts z 0 + count_digit 0 known.d0.result (known.in-Some.field-0.now ∷ known.borrow-next.new)) (omega) ∙ hrow)
+      known.requires.0
+
+pub hist_fused_u32_opt-overflow_add-counts-2 {𝓁} : hist_fused_u32_opt-overflow_add-counts-2-goal {𝓁}
+hist_fused_u32_opt-overflow_add-counts-2 known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d1.result < 256 = grind (known.d1.is, known.digit_u32-2.ensures.bnd) in
+    let hd : known.d1.result ≡ digit 1 known.in-Some.field-0.now = known.d1.is ∙ known.digit_u32-2.ensures.val in
+    let hv : get_or known.loop-x.counts (256 + known.d1.result) 0 ≡ known.element-counts-2.value =
+        sym (get_elem_to_get_or known.loop-x.counts (256 + known.d1.result) known.element-counts-2.value known.element-counts-2.is) in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    let hrow = ap (λ ys. get_or known.loop-x.counts (256 + known.d1.result) 0 + count_digit 1 known.d1.result ys) (sym hiter) ∙ inv.1 1 (omega) known.d1.result hd_lt in
+    fused_overflow_helper known.loop-x.counts known.args.src.now known.borrow-next.new 1 known.d1.result known.element-counts-2.value known.in-Some.field-0.now hd_lt hd hv hrow known.requires.0
+
+pub hist_fused_u32_opt-overflow_add-counts-3 {𝓁} : hist_fused_u32_opt-overflow_add-counts-3-goal {𝓁}
+hist_fused_u32_opt-overflow_add-counts-3 known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d2.result < 256 = grind (known.d2.is, known.digit_u32-3.ensures.bnd) in
+    let hd : known.d2.result ≡ digit 2 known.in-Some.field-0.now = known.d2.is ∙ known.digit_u32-3.ensures.val in
+    let hv : get_or known.loop-x.counts (512 + known.d2.result) 0 ≡ known.element-counts-3.value =
+        sym (get_elem_to_get_or known.loop-x.counts (512 + known.d2.result) known.element-counts-3.value known.element-counts-3.is) in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    let hrow = ap (λ ys. get_or known.loop-x.counts (512 + known.d2.result) 0 + count_digit 2 known.d2.result ys) (sym hiter) ∙ inv.1 2 (omega) known.d2.result hd_lt in
+    fused_overflow_helper known.loop-x.counts known.args.src.now known.borrow-next.new 2 known.d2.result known.element-counts-3.value known.in-Some.field-0.now hd_lt hd hv hrow known.requires.0
+
+pub hist_fused_u32_opt-overflow_add-counts-4 {𝓁} : hist_fused_u32_opt-overflow_add-counts-4-goal {𝓁}
+hist_fused_u32_opt-overflow_add-counts-4 known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d3.result < 256 = grind (known.d3.is, known.digit_u32-4.ensures.bnd) in
+    let hd : known.d3.result ≡ digit 3 known.in-Some.field-0.now = known.d3.is ∙ known.digit_u32-4.ensures.val in
+    let hv : get_or known.loop-x.counts (768 + known.d3.result) 0 ≡ known.element-counts-4.value =
+        sym (get_elem_to_get_or known.loop-x.counts (768 + known.d3.result) known.element-counts-4.value known.element-counts-4.is) in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    let hrow = ap (λ ys. get_or known.loop-x.counts (768 + known.d3.result) 0 + count_digit 3 known.d3.result ys) (sym hiter) ∙ inv.1 3 (omega) known.d3.result hd_lt in
+    fused_overflow_helper known.loop-x.counts known.args.src.now known.borrow-next.new 3 known.d3.result known.element-counts-4.value known.in-Some.field-0.now hd_lt hd hv hrow known.requires.0
+
+-- Fused u32 loop-x-preserved
+pub hist_fused_u32_opt-loop-x-preserved {𝓁} : hist_fused_u32_opt-loop-x-preserved-goal {𝓁}
+hist_fused_u32_opt-loop-x-preserved known =
+    let inv = known.loop-x.invariant in
+    let c0 = known.loop-x.counts in
+    let x = known.in-Some.field-0.now in
+    let rest = known.borrow-next.new in
+    let d0 = known.d0.result in let d1 = known.d1.result in let d2 = known.d2.result in let d3 = known.d3.result in
+    let v0 = known.element-counts.value in let v1 = known.element-counts-2.value in let v2 = known.element-counts-3.value in let v3 = known.element-counts-4.value in
+    let hd0l : d0 < 256 = grind (known.d0.is, known.digit_u32.ensures.bnd) in
+    let hd1l : d1 < 256 = grind (known.d1.is, known.digit_u32-2.ensures.bnd) in
+    let hd2l : d2 < 256 = grind (known.d2.is, known.digit_u32-3.ensures.bnd) in
+    let hd3l : d3 < 256 = grind (known.d3.is, known.digit_u32-4.ensures.bnd) in
+    let hd0 : d0 ≡ digit 0 x = known.d0.is ∙ known.digit_u32.ensures.val in
+    let hd1 : d1 ≡ digit 1 x = known.d1.is ∙ known.digit_u32-2.ensures.val in
+    let hd2 : d2 ≡ digit 2 x = known.d2.is ∙ known.digit_u32-3.ensures.val in
+    let hd3 : d3 ≡ digit 3 x = known.d3.is ∙ known.digit_u32-4.ensures.val in
+    let hv0 : get_or c0 (0 * 256 + d0) 0 ≡ v0 = ap (λ z. get_or c0 z 0) (omega) ∙ sym (get_elem_to_get_or c0 d0 v0 known.element-counts.is) in
+    let hv1 : get_or c0 (256 + d1) 0 ≡ v1 = sym (get_elem_to_get_or c0 (256 + d1) v1 known.element-counts-2.is) in
+    let hv2 : get_or c0 (512 + d2) 0 ≡ v2 = sym (get_elem_to_get_or c0 (512 + d2) v2 known.element-counts-3.is) in
+    let hv3 : get_or c0 (768 + d3) 0 ≡ v3 = sym (get_elem_to_get_or c0 (768 + d3) v3 known.element-counts-4.is) in
+    let c1 = set c0 d0 (v0 + 1) in
+    let c2 = set c1 (256 + d1) (v1 + 1) in
+    let c3 = set c2 (512 + d2) (v2 + 1) in
+    let c4 = set c3 (768 + d3) (v3 + 1) in
+    let hl0 : 1024 ≤ length c0 = grind (inv.0, known.requires) in
+    let hlen1 : length c1 ≡ length c0 = length-set c0 d0 (v0 + 1) in
+    let hlen2 : length c2 ≡ length c0 = length-set c1 (256 + d1) (v1 + 1) ∙ hlen1 in
+    let hlen3 : length c3 ≡ length c0 = length-set c2 (512 + d2) (v2 + 1) ∙ hlen2 in
+    let hlen4 : length c4 ≡ length c0 = length-set c3 (768 + d3) (v3 + 1) ∙ hlen3 in
+    let hiter : known.loop-x.x-iterator ≡ x ∷ rest = grind (known.next.ensures.value, known.in-Some.is) in
+    let row : (p : ℕ) → p < 4 → (b : ℕ) → b < 256 → get_or c4 (p * 256 + b) 0 + count_digit p b rest ≡ count_digit p b known.args.src.now =
+        λ p hp b hb.
+          let tail_for : (q : ℕ) → q < 4 → get_or c0 (q * 256 + b) 0 + count_digit q b (x ∷ rest) ≡ count_digit q b known.args.src.now =
+              λ q hq. ap (λ ys. get_or c0 (q * 256 + b) 0 + count_digit q b ys) (sym hiter) ∙ inv.1 q hq b hb in
+          elim p as (λ q. q < 4 → get_or c4 (q * 256 + b) 0 + count_digit q b rest ≡ count_digit q b known.args.src.now) [
+            zero ↦ λ _.
+              let o3 = slot_read_other c3 (768 + d3) 3 d3 v3 0 b (omega) hd3l hb (omega) in
+              let o2 = slot_read_other c2 (512 + d2) 2 d2 v2 0 b (omega) hd2l hb (omega) in
+              let o1 = slot_read_other c1 (256 + d1) 1 d1 v1 0 b (omega) hd1l hb (omega) in
+              ap (λ z. z + count_digit 0 b rest) (o3 ∙ o2 ∙ o1)
+              ∙ slot_set_same_step c0 c0 d0 0 d0 v0 b x rest (omega) (omega only (hl0, hd0l)) hv0 refl hd0
+              ∙ tail_for 0 (omega)
+          | suc zero ↦ λ _.
+              let o3 = slot_read_other c3 (768 + d3) 3 d3 v3 1 b (omega) hd3l hb (omega) in
+              let o2 = slot_read_other c2 (512 + d2) 2 d2 v2 1 b (omega) hd2l hb (omega) in
+              let r0 = slot_read_other c0 d0 0 d0 v0 1 d1 (omega) hd0l hd1l (omega) in
+              let r0b = slot_read_other c0 d0 0 d0 v0 1 b (omega) hd0l hb (omega) in
+              ap (λ z. z + count_digit 1 b rest) (o3 ∙ o2)
+              ∙ slot_set_same_step c1 c0 (256 + d1) 1 d1 v1 b x rest (omega) (omega only (hlen1, hl0, hd1l)) (r0 ∙ hv1) r0b hd1
+              ∙ tail_for 1 (omega)
+          | suc (suc zero) ↦ λ _.
+              let o3 = slot_read_other c3 (768 + d3) 3 d3 v3 2 b (omega) hd3l hb (omega) in
+              let r1 = slot_read_other c1 (256 + d1) 1 d1 v1 2 d2 (omega) hd1l hd2l (omega) in
+              let r0 = slot_read_other c0 d0 0 d0 v0 2 d2 (omega) hd0l hd2l (omega) in
+              let r1b = slot_read_other c1 (256 + d1) 1 d1 v1 2 b (omega) hd1l hb (omega) in
+              let r0b = slot_read_other c0 d0 0 d0 v0 2 b (omega) hd0l hb (omega) in
+              ap (λ z. z + count_digit 2 b rest) o3
+              ∙ slot_set_same_step c2 c0 (512 + d2) 2 d2 v2 b x rest (omega) (omega only (hlen2, hl0, hd2l)) (r1 ∙ r0 ∙ hv2) (r1b ∙ r0b) hd2
+              ∙ tail_for 2 (omega)
+          | suc (suc (suc zero)) ↦ λ _.
+              let r2 = slot_read_other c2 (512 + d2) 2 d2 v2 3 d3 (omega) hd2l hd3l (omega) in
+              let r1 = slot_read_other c1 (256 + d1) 1 d1 v1 3 d3 (omega) hd1l hd3l (omega) in
+              let r0 = slot_read_other c0 d0 0 d0 v0 3 d3 (omega) hd0l hd3l (omega) in
+              let r2b = slot_read_other c2 (512 + d2) 2 d2 v2 3 b (omega) hd2l hb (omega) in
+              let r1b = slot_read_other c1 (256 + d1) 1 d1 v1 3 b (omega) hd1l hb (omega) in
+              let r0b = slot_read_other c0 d0 0 d0 v0 3 b (omega) hd0l hb (omega) in
+              slot_set_same_step c3 c0 (768 + d3) 3 d3 v3 b x rest (omega) (omega only (hlen3, hl0, hd3l)) (r2 ∙ r1 ∙ r0 ∙ hv3) (r2b ∙ r1b ∙ r0b) hd3
+              ∙ tail_for 3 (omega)
+          | suc (suc (suc (suc _))) ↦ λ hbad. absurd (omega only (hbad))
+          ] hp in
+    (hlen4 ∙ inv.0, row)
+
+-- Fused u64 overflow bounds
+pub hist_fused_u64_opt-overflow_add-counts {𝓁} : hist_fused_u64_opt-overflow_add-counts-goal {𝓁}
+hist_fused_u64_opt-overflow_add-counts known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d0.result < 256 = grind (known.d0.is, known.digit_u64.ensures.bnd) in
+    let hd : known.d0.result ≡ digit 0 known.in-Some.field-0.now = known.d0.is ∙ known.digit_u64.ensures.val in
+    let hv : get_or known.loop-x.counts known.d0.result 0 ≡ known.element-counts.value =
+        sym (get_elem_to_get_or known.loop-x.counts known.d0.result known.element-counts.value known.element-counts.is) in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    let hrow = ap (λ ys. get_or known.loop-x.counts known.d0.result 0 + count_digit 0 known.d0.result ys) (sym hiter)
+               ∙ ap (λ z. get_or known.loop-x.counts z 0 + count_digit 0 known.d0.result known.loop-x.x-iterator) (omega)
+               ∙ inv.1 0 (omega) known.d0.result hd_lt in
+    fused_overflow_helper known.loop-x.counts known.args.src.now known.borrow-next.new 0 known.d0.result known.element-counts.value known.in-Some.field-0.now hd_lt hd
+      (ap (λ z. get_or known.loop-x.counts z 0) (omega) ∙ hv)
+      (ap (λ z. get_or known.loop-x.counts z 0 + count_digit 0 known.d0.result (known.in-Some.field-0.now ∷ known.borrow-next.new)) (omega) ∙ hrow)
+      known.requires.0
+
+pub hist_fused_u64_opt-overflow_add-counts-2 {𝓁} : hist_fused_u64_opt-overflow_add-counts-2-goal {𝓁}
+hist_fused_u64_opt-overflow_add-counts-2 known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d1.result < 256 = grind (known.d1.is, known.digit_u64-2.ensures.bnd) in
+    let hd : known.d1.result ≡ digit 1 known.in-Some.field-0.now = known.d1.is ∙ known.digit_u64-2.ensures.val in
+    let hv : get_or known.loop-x.counts (256 + known.d1.result) 0 ≡ known.element-counts-2.value =
+        sym (get_elem_to_get_or known.loop-x.counts (256 + known.d1.result) known.element-counts-2.value known.element-counts-2.is) in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    let hrow = ap (λ ys. get_or known.loop-x.counts (256 + known.d1.result) 0 + count_digit 1 known.d1.result ys) (sym hiter) ∙ inv.1 1 (omega) known.d1.result hd_lt in
+    fused_overflow_helper known.loop-x.counts known.args.src.now known.borrow-next.new 1 known.d1.result known.element-counts-2.value known.in-Some.field-0.now hd_lt hd hv hrow known.requires.0
+
+pub hist_fused_u64_opt-overflow_add-counts-3 {𝓁} : hist_fused_u64_opt-overflow_add-counts-3-goal {𝓁}
+hist_fused_u64_opt-overflow_add-counts-3 known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d2.result < 256 = grind (known.d2.is, known.digit_u64-3.ensures.bnd) in
+    let hd : known.d2.result ≡ digit 2 known.in-Some.field-0.now = known.d2.is ∙ known.digit_u64-3.ensures.val in
+    let hv : get_or known.loop-x.counts (512 + known.d2.result) 0 ≡ known.element-counts-3.value =
+        sym (get_elem_to_get_or known.loop-x.counts (512 + known.d2.result) known.element-counts-3.value known.element-counts-3.is) in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    let hrow = ap (λ ys. get_or known.loop-x.counts (512 + known.d2.result) 0 + count_digit 2 known.d2.result ys) (sym hiter) ∙ inv.1 2 (omega) known.d2.result hd_lt in
+    fused_overflow_helper known.loop-x.counts known.args.src.now known.borrow-next.new 2 known.d2.result known.element-counts-3.value known.in-Some.field-0.now hd_lt hd hv hrow known.requires.0
+
+pub hist_fused_u64_opt-overflow_add-counts-4 {𝓁} : hist_fused_u64_opt-overflow_add-counts-4-goal {𝓁}
+hist_fused_u64_opt-overflow_add-counts-4 known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d3.result < 256 = grind (known.d3.is, known.digit_u64-4.ensures.bnd) in
+    let hd : known.d3.result ≡ digit 3 known.in-Some.field-0.now = known.d3.is ∙ known.digit_u64-4.ensures.val in
+    let hv : get_or known.loop-x.counts (768 + known.d3.result) 0 ≡ known.element-counts-4.value =
+        sym (get_elem_to_get_or known.loop-x.counts (768 + known.d3.result) known.element-counts-4.value known.element-counts-4.is) in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    let hrow = ap (λ ys. get_or known.loop-x.counts (768 + known.d3.result) 0 + count_digit 3 known.d3.result ys) (sym hiter) ∙ inv.1 3 (omega) known.d3.result hd_lt in
+    fused_overflow_helper known.loop-x.counts known.args.src.now known.borrow-next.new 3 known.d3.result known.element-counts-4.value known.in-Some.field-0.now hd_lt hd hv hrow known.requires.0
+
+pub hist_fused_u64_opt-overflow_add-counts-5 {𝓁} : hist_fused_u64_opt-overflow_add-counts-5-goal {𝓁}
+hist_fused_u64_opt-overflow_add-counts-5 known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d4.result < 256 = grind (known.d4.is, known.digit_u64-5.ensures.bnd) in
+    let hd : known.d4.result ≡ digit 4 known.in-Some.field-0.now = known.d4.is ∙ known.digit_u64-5.ensures.val in
+    let hv : get_or known.loop-x.counts (1024 + known.d4.result) 0 ≡ known.element-counts-5.value =
+        sym (get_elem_to_get_or known.loop-x.counts (1024 + known.d4.result) known.element-counts-5.value known.element-counts-5.is) in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    let hrow = ap (λ ys. get_or known.loop-x.counts (1024 + known.d4.result) 0 + count_digit 4 known.d4.result ys) (sym hiter) ∙ inv.1 4 (omega) known.d4.result hd_lt in
+    fused_overflow_helper known.loop-x.counts known.args.src.now known.borrow-next.new 4 known.d4.result known.element-counts-5.value known.in-Some.field-0.now hd_lt hd hv hrow known.requires.0
+
+pub hist_fused_u64_opt-overflow_add-counts-6 {𝓁} : hist_fused_u64_opt-overflow_add-counts-6-goal {𝓁}
+hist_fused_u64_opt-overflow_add-counts-6 known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d5.result < 256 = grind (known.d5.is, known.digit_u64-6.ensures.bnd) in
+    let hd : known.d5.result ≡ digit 5 known.in-Some.field-0.now = known.d5.is ∙ known.digit_u64-6.ensures.val in
+    let hv : get_or known.loop-x.counts (1280 + known.d5.result) 0 ≡ known.element-counts-6.value =
+        sym (get_elem_to_get_or known.loop-x.counts (1280 + known.d5.result) known.element-counts-6.value known.element-counts-6.is) in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    let hrow = ap (λ ys. get_or known.loop-x.counts (1280 + known.d5.result) 0 + count_digit 5 known.d5.result ys) (sym hiter) ∙ inv.1 5 (omega) known.d5.result hd_lt in
+    fused_overflow_helper known.loop-x.counts known.args.src.now known.borrow-next.new 5 known.d5.result known.element-counts-6.value known.in-Some.field-0.now hd_lt hd hv hrow known.requires.0
+
+pub hist_fused_u64_opt-overflow_add-counts-7 {𝓁} : hist_fused_u64_opt-overflow_add-counts-7-goal {𝓁}
+hist_fused_u64_opt-overflow_add-counts-7 known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d6.result < 256 = grind (known.d6.is, known.digit_u64-7.ensures.bnd) in
+    let hd : known.d6.result ≡ digit 6 known.in-Some.field-0.now = known.d6.is ∙ known.digit_u64-7.ensures.val in
+    let hv : get_or known.loop-x.counts (1536 + known.d6.result) 0 ≡ known.element-counts-7.value =
+        sym (get_elem_to_get_or known.loop-x.counts (1536 + known.d6.result) known.element-counts-7.value known.element-counts-7.is) in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    let hrow = ap (λ ys. get_or known.loop-x.counts (1536 + known.d6.result) 0 + count_digit 6 known.d6.result ys) (sym hiter) ∙ inv.1 6 (omega) known.d6.result hd_lt in
+    fused_overflow_helper known.loop-x.counts known.args.src.now known.borrow-next.new 6 known.d6.result known.element-counts-7.value known.in-Some.field-0.now hd_lt hd hv hrow known.requires.0
+
+pub hist_fused_u64_opt-overflow_add-counts-8 {𝓁} : hist_fused_u64_opt-overflow_add-counts-8-goal {𝓁}
+hist_fused_u64_opt-overflow_add-counts-8 known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d7.result < 256 = grind (known.d7.is, known.digit_u64-8.ensures.bnd) in
+    let hd : known.d7.result ≡ digit 7 known.in-Some.field-0.now = known.d7.is ∙ known.digit_u64-8.ensures.val in
+    let hv : get_or known.loop-x.counts (1792 + known.d7.result) 0 ≡ known.element-counts-8.value =
+        sym (get_elem_to_get_or known.loop-x.counts (1792 + known.d7.result) known.element-counts-8.value known.element-counts-8.is) in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    let hrow = ap (λ ys. get_or known.loop-x.counts (1792 + known.d7.result) 0 + count_digit 7 known.d7.result ys) (sym hiter) ∙ inv.1 7 (omega) known.d7.result hd_lt in
+    fused_overflow_helper known.loop-x.counts known.args.src.now known.borrow-next.new 7 known.d7.result known.element-counts-8.value known.in-Some.field-0.now hd_lt hd hv hrow known.requires.0
+
+-- Fused u64 loop-x-preserved
+pub hist_fused_u64_opt-loop-x-preserved {𝓁} : hist_fused_u64_opt-loop-x-preserved-goal {𝓁}
+hist_fused_u64_opt-loop-x-preserved known =
+    let inv = known.loop-x.invariant in
+    let c0 = known.loop-x.counts in
+    let x = known.in-Some.field-0.now in
+    let rest = known.borrow-next.new in
+    let d0 = known.d0.result in let d1 = known.d1.result in let d2 = known.d2.result in let d3 = known.d3.result in
+    let d4 = known.d4.result in let d5 = known.d5.result in let d6 = known.d6.result in let d7 = known.d7.result in
+    let v0 = known.element-counts.value in let v1 = known.element-counts-2.value in let v2 = known.element-counts-3.value in let v3 = known.element-counts-4.value in
+    let v4 = known.element-counts-5.value in let v5 = known.element-counts-6.value in let v6 = known.element-counts-7.value in let v7 = known.element-counts-8.value in
+    let hd0l : d0 < 256 = grind (known.d0.is, known.digit_u64.ensures.bnd) in
+    let hd1l : d1 < 256 = grind (known.d1.is, known.digit_u64-2.ensures.bnd) in
+    let hd2l : d2 < 256 = grind (known.d2.is, known.digit_u64-3.ensures.bnd) in
+    let hd3l : d3 < 256 = grind (known.d3.is, known.digit_u64-4.ensures.bnd) in
+    let hd4l : d4 < 256 = grind (known.d4.is, known.digit_u64-5.ensures.bnd) in
+    let hd5l : d5 < 256 = grind (known.d5.is, known.digit_u64-6.ensures.bnd) in
+    let hd6l : d6 < 256 = grind (known.d6.is, known.digit_u64-7.ensures.bnd) in
+    let hd7l : d7 < 256 = grind (known.d7.is, known.digit_u64-8.ensures.bnd) in
+    let hd0 : d0 ≡ digit 0 x = known.d0.is ∙ known.digit_u64.ensures.val in
+    let hd1 : d1 ≡ digit 1 x = known.d1.is ∙ known.digit_u64-2.ensures.val in
+    let hd2 : d2 ≡ digit 2 x = known.d2.is ∙ known.digit_u64-3.ensures.val in
+    let hd3 : d3 ≡ digit 3 x = known.d3.is ∙ known.digit_u64-4.ensures.val in
+    let hd4 : d4 ≡ digit 4 x = known.d4.is ∙ known.digit_u64-5.ensures.val in
+    let hd5 : d5 ≡ digit 5 x = known.d5.is ∙ known.digit_u64-6.ensures.val in
+    let hd6 : d6 ≡ digit 6 x = known.d6.is ∙ known.digit_u64-7.ensures.val in
+    let hd7 : d7 ≡ digit 7 x = known.d7.is ∙ known.digit_u64-8.ensures.val in
+    let hv0 : get_or c0 (0 * 256 + d0) 0 ≡ v0 = ap (λ z. get_or c0 z 0) (omega) ∙ sym (get_elem_to_get_or c0 d0 v0 known.element-counts.is) in
+    let hv1 : get_or c0 (256 + d1) 0 ≡ v1 = sym (get_elem_to_get_or c0 (256 + d1) v1 known.element-counts-2.is) in
+    let hv2 : get_or c0 (512 + d2) 0 ≡ v2 = sym (get_elem_to_get_or c0 (512 + d2) v2 known.element-counts-3.is) in
+    let hv3 : get_or c0 (768 + d3) 0 ≡ v3 = sym (get_elem_to_get_or c0 (768 + d3) v3 known.element-counts-4.is) in
+    let hv4 : get_or c0 (1024 + d4) 0 ≡ v4 = sym (get_elem_to_get_or c0 (1024 + d4) v4 known.element-counts-5.is) in
+    let hv5 : get_or c0 (1280 + d5) 0 ≡ v5 = sym (get_elem_to_get_or c0 (1280 + d5) v5 known.element-counts-6.is) in
+    let hv6 : get_or c0 (1536 + d6) 0 ≡ v6 = sym (get_elem_to_get_or c0 (1536 + d6) v6 known.element-counts-7.is) in
+    let hv7 : get_or c0 (1792 + d7) 0 ≡ v7 = sym (get_elem_to_get_or c0 (1792 + d7) v7 known.element-counts-8.is) in
+    let c1 = set c0 d0 (v0 + 1) in
+    let c2 = set c1 (256 + d1) (v1 + 1) in
+    let c3 = set c2 (512 + d2) (v2 + 1) in
+    let c4 = set c3 (768 + d3) (v3 + 1) in
+    let c5 = set c4 (1024 + d4) (v4 + 1) in
+    let c6 = set c5 (1280 + d5) (v5 + 1) in
+    let c7 = set c6 (1536 + d6) (v6 + 1) in
+    let c8 = set c7 (1792 + d7) (v7 + 1) in
+    let hl0 : 2048 ≤ length c0 = grind (inv.0, known.requires) in
+    let hlen1 : length c1 ≡ length c0 = length-set c0 d0 (v0 + 1) in
+    let hlen2 : length c2 ≡ length c0 = length-set c1 (256 + d1) (v1 + 1) ∙ hlen1 in
+    let hlen3 : length c3 ≡ length c0 = length-set c2 (512 + d2) (v2 + 1) ∙ hlen2 in
+    let hlen4 : length c4 ≡ length c0 = length-set c3 (768 + d3) (v3 + 1) ∙ hlen3 in
+    let hlen5 : length c5 ≡ length c0 = length-set c4 (1024 + d4) (v4 + 1) ∙ hlen4 in
+    let hlen6 : length c6 ≡ length c0 = length-set c5 (1280 + d5) (v5 + 1) ∙ hlen5 in
+    let hlen7 : length c7 ≡ length c0 = length-set c6 (1536 + d6) (v6 + 1) ∙ hlen6 in
+    let hlen8 : length c8 ≡ length c0 = length-set c7 (1792 + d7) (v7 + 1) ∙ hlen7 in
+    let hiter : known.loop-x.x-iterator ≡ x ∷ rest = grind (known.next.ensures.value, known.in-Some.is) in
+    let keep4 : (p b : ℕ) → b < 256 → p < 4 → get_or c8 (p * 256 + b) 0 ≡ get_or c4 (p * 256 + b) 0 =
+        λ p b hb hp.
+          slot_read_other c7 (1792 + d7) 7 d7 v7 p b (omega) hd7l hb (omega)
+          ∙ slot_read_other c6 (1536 + d6) 6 d6 v6 p b (omega) hd6l hb (omega)
+          ∙ slot_read_other c5 (1280 + d5) 5 d5 v5 p b (omega) hd5l hb (omega)
+          ∙ slot_read_other c4 (1024 + d4) 4 d4 v4 p b (omega) hd4l hb (omega) in
+    let orig4 : (p b : ℕ) → b < 256 → 4 ≤ p → get_or c4 (p * 256 + b) 0 ≡ get_or c0 (p * 256 + b) 0 =
+        λ p b hb hp.
+          slot_read_other c3 (768 + d3) 3 d3 v3 p b (omega) hd3l hb (omega)
+          ∙ slot_read_other c2 (512 + d2) 2 d2 v2 p b (omega) hd2l hb (omega)
+          ∙ slot_read_other c1 (256 + d1) 1 d1 v1 p b (omega) hd1l hb (omega)
+          ∙ slot_read_other c0 d0 0 d0 v0 p b (omega) hd0l hb (omega) in
+    let row : (p : ℕ) → p < 8 → (b : ℕ) → b < 256 → get_or c8 (p * 256 + b) 0 + count_digit p b rest ≡ count_digit p b known.args.src.now =
+        λ p hp b hb.
+          let tail_for : (q : ℕ) → q < 8 → get_or c0 (q * 256 + b) 0 + count_digit q b (x ∷ rest) ≡ count_digit q b known.args.src.now =
+              λ q hq. ap (λ ys. get_or c0 (q * 256 + b) 0 + count_digit q b ys) (sym hiter) ∙ inv.1 q hq b hb in
+          elim p as (λ q. q < 8 → get_or c8 (q * 256 + b) 0 + count_digit q b rest ≡ count_digit q b known.args.src.now) [
+            zero ↦ λ _.
+              ap (λ z. z + count_digit 0 b rest) (keep4 0 b hb (omega) ∙ slot_read_other c3 (768 + d3) 3 d3 v3 0 b (omega) hd3l hb (omega) ∙ slot_read_other c2 (512 + d2) 2 d2 v2 0 b (omega) hd2l hb (omega) ∙ slot_read_other c1 (256 + d1) 1 d1 v1 0 b (omega) hd1l hb (omega))
+              ∙ slot_set_same_step c0 c0 d0 0 d0 v0 b x rest (omega) (omega only (hl0, hd0l)) hv0 refl hd0
+              ∙ tail_for 0 (omega)
+          | suc zero ↦ λ _.
+              ap (λ z. z + count_digit 1 b rest) (keep4 1 b hb (omega) ∙ slot_read_other c3 (768 + d3) 3 d3 v3 1 b (omega) hd3l hb (omega) ∙ slot_read_other c2 (512 + d2) 2 d2 v2 1 b (omega) hd2l hb (omega))
+              ∙ slot_set_same_step c1 c0 (256 + d1) 1 d1 v1 b x rest (omega) (omega only (hlen1, hl0, hd1l)) (slot_read_other c0 d0 0 d0 v0 1 d1 (omega) hd0l hd1l (omega) ∙ hv1) (slot_read_other c0 d0 0 d0 v0 1 b (omega) hd0l hb (omega)) hd1
+              ∙ tail_for 1 (omega)
+          | suc (suc zero) ↦ λ _.
+              ap (λ z. z + count_digit 2 b rest) (keep4 2 b hb (omega) ∙ slot_read_other c3 (768 + d3) 3 d3 v3 2 b (omega) hd3l hb (omega))
+              ∙ slot_set_same_step c2 c0 (512 + d2) 2 d2 v2 b x rest (omega) (omega only (hlen2, hl0, hd2l)) (slot_read_other c1 (256 + d1) 1 d1 v1 2 d2 (omega) hd1l hd2l (omega) ∙ slot_read_other c0 d0 0 d0 v0 2 d2 (omega) hd0l hd2l (omega) ∙ hv2) (slot_read_other c1 (256 + d1) 1 d1 v1 2 b (omega) hd1l hb (omega) ∙ slot_read_other c0 d0 0 d0 v0 2 b (omega) hd0l hb (omega)) hd2
+              ∙ tail_for 2 (omega)
+          | suc (suc (suc zero)) ↦ λ _.
+              ap (λ z. z + count_digit 3 b rest) (keep4 3 b hb (omega))
+              ∙ slot_set_same_step c3 c0 (768 + d3) 3 d3 v3 b x rest (omega) (omega only (hlen3, hl0, hd3l)) (slot_read_other c2 (512 + d2) 2 d2 v2 3 d3 (omega) hd2l hd3l (omega) ∙ slot_read_other c1 (256 + d1) 1 d1 v1 3 d3 (omega) hd1l hd3l (omega) ∙ slot_read_other c0 d0 0 d0 v0 3 d3 (omega) hd0l hd3l (omega) ∙ hv3) (slot_read_other c2 (512 + d2) 2 d2 v2 3 b (omega) hd2l hb (omega) ∙ slot_read_other c1 (256 + d1) 1 d1 v1 3 b (omega) hd1l hb (omega) ∙ slot_read_other c0 d0 0 d0 v0 3 b (omega) hd0l hb (omega)) hd3
+              ∙ tail_for 3 (omega)
+          | suc (suc (suc (suc zero))) ↦ λ _.
+              ap (λ z. z + count_digit 4 b rest) (slot_read_other c7 (1792 + d7) 7 d7 v7 4 b (omega) hd7l hb (omega) ∙ slot_read_other c6 (1536 + d6) 6 d6 v6 4 b (omega) hd6l hb (omega) ∙ slot_read_other c5 (1280 + d5) 5 d5 v5 4 b (omega) hd5l hb (omega))
+              ∙ slot_set_same_step c4 c0 (1024 + d4) 4 d4 v4 b x rest (omega) (omega only (hlen4, hl0, hd4l)) (orig4 4 d4 hd4l (omega) ∙ hv4) (orig4 4 b hb (omega)) hd4
+              ∙ tail_for 4 (omega)
+          | suc (suc (suc (suc (suc zero)))) ↦ λ _.
+              ap (λ z. z + count_digit 5 b rest) (slot_read_other c7 (1792 + d7) 7 d7 v7 5 b (omega) hd7l hb (omega) ∙ slot_read_other c6 (1536 + d6) 6 d6 v6 5 b (omega) hd6l hb (omega))
+              ∙ slot_set_same_step c5 c0 (1280 + d5) 5 d5 v5 b x rest (omega) (omega only (hlen5, hl0, hd5l)) (slot_read_other c4 (1024 + d4) 4 d4 v4 5 d5 (omega) hd4l hd5l (omega) ∙ orig4 5 d5 hd5l (omega) ∙ hv5) (slot_read_other c4 (1024 + d4) 4 d4 v4 5 b (omega) hd4l hb (omega) ∙ orig4 5 b hb (omega)) hd5
+              ∙ tail_for 5 (omega)
+          | suc (suc (suc (suc (suc (suc zero))))) ↦ λ _.
+              ap (λ z. z + count_digit 6 b rest) (slot_read_other c7 (1792 + d7) 7 d7 v7 6 b (omega) hd7l hb (omega))
+              ∙ slot_set_same_step c6 c0 (1536 + d6) 6 d6 v6 b x rest (omega) (omega only (hlen6, hl0, hd6l)) (slot_read_other c5 (1280 + d5) 5 d5 v5 6 d6 (omega) hd5l hd6l (omega) ∙ slot_read_other c4 (1024 + d4) 4 d4 v4 6 d6 (omega) hd4l hd6l (omega) ∙ orig4 6 d6 hd6l (omega) ∙ hv6) (slot_read_other c5 (1280 + d5) 5 d5 v5 6 b (omega) hd5l hb (omega) ∙ slot_read_other c4 (1024 + d4) 4 d4 v4 6 b (omega) hd4l hb (omega) ∙ orig4 6 b hb (omega)) hd6
+              ∙ tail_for 6 (omega)
+          | suc (suc (suc (suc (suc (suc (suc zero)))))) ↦ λ _.
+              slot_set_same_step c7 c0 (1792 + d7) 7 d7 v7 b x rest (omega) (omega only (hlen7, hl0, hd7l)) (slot_read_other c6 (1536 + d6) 6 d6 v6 7 d7 (omega) hd6l hd7l (omega) ∙ slot_read_other c5 (1280 + d5) 5 d5 v5 7 d7 (omega) hd5l hd7l (omega) ∙ slot_read_other c4 (1024 + d4) 4 d4 v4 7 d7 (omega) hd4l hd7l (omega) ∙ orig4 7 d7 hd7l (omega) ∙ hv7) (slot_read_other c6 (1536 + d6) 6 d6 v6 7 b (omega) hd6l hb (omega) ∙ slot_read_other c5 (1280 + d5) 5 d5 v5 7 b (omega) hd5l hb (omega) ∙ slot_read_other c4 (1024 + d4) 4 d4 v4 7 b (omega) hd4l hb (omega) ∙ orig4 7 b hb (omega)) hd7
+              ∙ tail_for 7 (omega)
+          | suc (suc (suc (suc (suc (suc (suc (suc _))))))) ↦ λ hbad. absurd (omega only (hbad))
+          ] hp in
+    (hlen8 ∙ inv.0, row)

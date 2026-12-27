@@ -1,0 +1,51 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.embree_opt.crate.given use
+    hist_fused_u32_opt-given, hist_fused_u64_opt-given, prefix_skip_opt-given
+from Rattle.embree_opt.specs use count_digit, prefix_sum_buckets
+from native.List use get_or, length
+from std.Bool use true
+from std.Path use ◌≡◌
+
+abbrev pub hist_fused_u32_opt {𝓁} : hist_fused_u32_opt-given {𝓁, _}
+hist_fused_u32_opt = record {
+  zero = λ now.
+    (now.j ≤ 1024)
+    × (length now.counts.old ≡ length now.args.counts.old)
+    × ((k : ℕ) → k < now.j → get_or now.counts.old k 0 ≡ 0);
+  zero-measure = λ now. 1024 - now.j;
+  loop-x = λ now.
+    (length now.counts.old ≡ length now.args.counts.old)
+    × ((p : ℕ) → p < 4 → (b : ℕ) → b < 256 →
+        get_or now.counts.old (p * 256 + b) 0 + count_digit p b now.x-iterator
+        ≡ count_digit p b now.src.now);
+}
+
+abbrev pub hist_fused_u64_opt {𝓁} : hist_fused_u64_opt-given {𝓁, _}
+hist_fused_u64_opt = record {
+  zero = λ now.
+    (now.j ≤ 2048)
+    × (length now.counts.old ≡ length now.args.counts.old)
+    × ((k : ℕ) → k < now.j → get_or now.counts.old k 0 ≡ 0);
+  zero-measure = λ now. 2048 - now.j;
+  loop-x = λ now.
+    (length now.counts.old ≡ length now.args.counts.old)
+    × ((p : ℕ) → p < 8 → (b : ℕ) → b < 256 →
+        get_or now.counts.old (p * 256 + b) 0 + count_digit p b now.x-iterator
+        ≡ count_digit p b now.src.now);
+}
+
+abbrev pub prefix_skip_opt {𝓁} : prefix_skip_opt-given {𝓁, _}
+prefix_skip_opt = record {
+  scan = λ now.
+    (now.b ≤ 256)
+    × (length now.offsets.old ≡ length now.args.offsets.old)
+    × (now.sum ≡ prefix_sum_buckets now.counts.now now.b)
+    × ((k : ℕ) → k < now.b →
+        get_or now.offsets.old k 0 ≡ prefix_sum_buckets now.counts.now k)
+    × (now.skip ≡ true → (j : ℕ) × (j < now.b) × (get_or now.counts.now j 0 ≡ now.n));
+  scan-measure = λ now. 256 - now.b;
+}

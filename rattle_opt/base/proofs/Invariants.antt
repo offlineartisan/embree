@@ -1,0 +1,60 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.embree_base.crate.given use
+    hist_pass_u32_base-given, hist_pass_u64_base-given, prefix_sum_base-given,
+    scatter_pass_u32_base-given
+from Rattle.embree_base.specs use count_digit, prefix_sum_buckets
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub hist_pass_u32_base {𝓁} : hist_pass_u32_base-given {𝓁, _}
+hist_pass_u32_base = record {
+  zero = λ now.
+    (now.j ≤ 256)
+    × (length now.counts.old ≡ length now.args.counts.old)
+    × ((b : ℕ) → b < now.j → get_or now.counts.old b 0 ≡ 0);
+  zero-measure = λ now. 256 - now.j;
+  loop-x = λ now.
+    (length now.counts.old ≡ length now.args.counts.old)
+    × ((b : ℕ) → b < 256 →
+        get_or now.counts.old b 0 + count_digit now.p b now.x-iterator
+        ≡ count_digit now.p b now.src.now);
+}
+
+abbrev pub hist_pass_u64_base {𝓁} : hist_pass_u64_base-given {𝓁, _}
+hist_pass_u64_base = record {
+  zero = λ now.
+    (now.j ≤ 256)
+    × (length now.counts.old ≡ length now.args.counts.old)
+    × ((b : ℕ) → b < now.j → get_or now.counts.old b 0 ≡ 0);
+  zero-measure = λ now. 256 - now.j;
+  loop-x = λ now.
+    (length now.counts.old ≡ length now.args.counts.old)
+    × ((b : ℕ) → b < 256 →
+        get_or now.counts.old b 0 + count_digit now.p b now.x-iterator
+        ≡ count_digit now.p b now.src.now);
+}
+
+abbrev pub prefix_sum_base {𝓁} : prefix_sum_base-given {𝓁, _}
+prefix_sum_base = record {
+  scan = λ now.
+    (now.b ≤ 256)
+    × (length now.offsets.old ≡ length now.args.offsets.old)
+    × (now.sum ≡ prefix_sum_buckets now.counts.now now.b)
+    × ((k : ℕ) → k < now.b →
+        get_or now.offsets.old k 0 ≡ prefix_sum_buckets now.counts.now k);
+  scan-measure = λ now. 256 - now.b;
+}
+
+abbrev pub scatter_pass_u32_base {𝓁} : scatter_pass_u32_base-given {𝓁, _}
+scatter_pass_u32_base = record {
+  loop-x = λ now.
+    (length now.dst.old ≡ length now.args.dst.old)
+    × (length now.offsets.old ≡ length now.args.offsets.old)
+    × ((b : ℕ) → b < 256 →
+        get_or now.offsets.old b 0 + count_digit now.p b now.x-iterator
+        ≡ get_or now.args.offsets.old b 0 + count_digit now.p b now.src.now);
+}

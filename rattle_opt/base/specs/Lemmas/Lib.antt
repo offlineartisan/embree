@@ -1,0 +1,141 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Shared Regime A lemmas for Embree ParallelRadixSort (`base` and `opt`).
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.dsp_core.specs.BlockQuant use sum_upto
+from Rattle.dsp_core.specs.Lemmas.ScheduleAlgebra use bit_and_two_pow_sub_one
+from Rattle.embree_base.specs use count_digit, digit, prefix_sum_buckets
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, set
+from native.Nat use mod-lt
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub digit_mask_eq : (x p : ℕ) → bit_and (x / 2 ^ (p * 8)) 255 ≡ digit p x
+unfolding digit
+digit_mask_eq x p = bit_and_two_pow_sub_one 8 (x / 2 ^ (p * 8))
+
+pub digit_lt_256 : (x p : ℕ) → digit p x < 256
+unfolding digit
+digit_lt_256 x p =
+    let h : 0 < 256 = omega in
+    mod-lt (x / 2 ^ (p * 8)) h
+
+pub count_digit_le_len : (p b : ℕ) (xs : List ℕ) → count_digit p b xs ≤ length xs
+count_digit_le_len _ _ [] = omega
+count_digit_le_len p b (x ∷ rest) =
+    let ih = count_digit_le_len p b rest in
+    grind (ih)
+
+pub sum_upto_mono : (f : ℕ → ℕ) (a b : ℕ) → a ≤ b → sum_upto f a ≤ sum_upto f b
+sum_upto_mono f a zero h =
+    let ha : a ≡ 0 = omega in
+    rw ha (omega)
+sum_upto_mono f a (suc b) h =
+    let ih = sum_upto_mono f a b in
+    grind (ih, h)
+
+pub sum_upto_step : (f : ℕ → ℕ) (b : ℕ) → sum_upto f (b + 1) ≡ sum_upto f b + f b
+sum_upto_step f b =
+    let e : b + 1 ≡ suc b = omega in
+    ap (sum_upto f) e
+
+pub zero_slot_step :
+    (xs : List ℕ) (j k : ℕ)
+    → j < length xs
+    → ((i : ℕ) → i < j → get_or xs i 0 ≡ 0)
+    → k < j + 1
+    → get_or (set xs j 0) k 0 ≡ 0
+zero_slot_step xs j k hlen hprev hk =
+    let cases : (k ≡ j) ⊎ (k < j) = omega in
+    elim cases [
+      inl eq ↦ rw eq (get_or-set_same xs j 0 0 hlen)
+    | inr lt ↦
+        let ne : j ≢ k = λ e. omega in
+        get_or-set-ne xs j k 0 0 ne ∙ hprev k lt
+    ]
+
+pub hist_inc_step :
+    (counts : List ℕ) (d v p b x : ℕ) (rest : List ℕ)
+    → d < length counts
+    → get_or counts d 0 ≡ v
+    → d ≡ digit p x
+    → get_or (set counts d (v + 1)) b 0 + count_digit p b rest
+      ≡ get_or counts b 0 + count_digit p b (x ∷ rest)
+hist_inc_step counts d v p b x rest hlen hv hd =
+    let cases : (b ≡ d) ⊎ (b ≢ d) = grind in
+    elim cases [
+      inl eq ↦
+        let hset : get_or (set counts d (v + 1)) d 0 ≡ v + 1 = get_or-set_same counts d (v + 1) 0 hlen in
+        let hbe : eqb (digit p x) b ≡ true = (eqb-eq-true_iff (digit p x) b).1 (sym hd ∙ sym eq) in
+        rw eq (grind (hset, hv, hbe))
+    | inr ne ↦
+        let hne : d ≢ b = λ e. ne (sym e) in
+        let hset : get_or (set counts d (v + 1)) b 0 ≡ get_or counts b 0 = get_or-set-ne counts d b (v + 1) 0 hne in
+        let hbe : eqb (digit p x) b ≡ false = (eqb-eq-false_iff (digit p x) b).1 (λ e. ne (sym e ∙ sym hd)) in
+        grind (hset, hbe)
+    ]
+
+pub slot_inc_same :
+    (cs : List ℕ) (q d v b x : ℕ) (rest : List ℕ)
+    → q * 256 + d < length cs
+    → get_or cs (q * 256 + d) 0 ≡ v
+    → d ≡ digit q x
+    → get_or (set cs (q * 256 + d) (v + 1)) (q * 256 + b) 0 + count_digit q b rest
+      ≡ get_or cs (q * 256 + b) 0 + count_digit q b (x ∷ rest)
+slot_inc_same cs q d v b x rest hlen hv hd =
+    let idx = q * 256 + d in
+    let target = q * 256 + b in
+    let cases : (b ≡ d) ⊎ (b ≢ d) = grind in
+    elim cases [
+      inl eq ↦
+        let hset : get_or (set cs idx (v + 1)) idx 0 ≡ v + 1 = get_or-set_same cs idx (v + 1) 0 hlen in
+        let hbe : eqb (digit q x) b ≡ true = (eqb-eq-true_iff (digit q x) b).1 (sym hd ∙ sym eq) in
+        rw eq (grind (hset, hv, hbe))
+    | inr ne ↦
+        let hne : idx ≢ target = λ e. ne (omega only (e)) in
+        let hset : get_or (set cs idx (v + 1)) target 0 ≡ get_or cs target 0 = get_or-set-ne cs idx target (v + 1) 0 hne in
+        let hbe : eqb (digit q x) b ≡ false = (eqb-eq-false_iff (digit q x) b).1 (λ e. ne (sym e ∙ sym hd)) in
+        grind (hset, hbe)
+    ]
+
+pub slot_inc_other :
+    (cs : List ℕ) (q d v p b : ℕ)
+    → d < 256 → b < 256 → p ≢ q
+    → get_or (set cs (q * 256 + d) (v + 1)) (p * 256 + b) 0
+      ≡ get_or cs (p * 256 + b) 0
+slot_inc_other cs q d v p b hd hb hne =
+    let idx_ne : q * 256 + d ≢ p * 256 + b = λ e. hne (grind only (e, hd, hb)) in
+    get_or-set-ne cs (q * 256 + d) (p * 256 + b) (v + 1) 0 idx_ne
+
+pub prefix_scan_helper :
+    (counts offsets : List ℕ) (b k sum : ℕ)
+    → b < length offsets
+    → sum ≡ prefix_sum_buckets counts b
+    → ((i : ℕ) → i < b → get_or offsets i 0 ≡ prefix_sum_buckets counts i)
+    → k < b + 1
+    → get_or (set offsets b sum) k 0 ≡ prefix_sum_buckets counts k
+prefix_scan_helper counts offsets b k sum hlen hsum hprev hk =
+    let cases : (k ≡ b) ⊎ (k < b) = omega in
+    elim cases [
+      inl eq ↦ rw eq (get_or-set_same offsets b sum 0 hlen ∙ hsum)
+    | inr lt ↦
+        let ne : b ≢ k = λ e. omega in
+        get_or-set-ne offsets b k sum 0 ne ∙ hprev k lt
+    ]
+
+pub single_bucket_all_eq :
+    (p b : ℕ) (xs : List ℕ)
+    → count_digit p b xs ≡ length xs
+    → (i : ℕ) → i < length xs
+    → digit p (get_or xs i 0) ≡ b
+single_bucket_all_eq _ _ [] _ _ hi = absurd omega
+single_bucket_all_eq p b (x ∷ rest) hcnt zero _ =
+    let hle = count_digit_le_len p b rest in
+    grind (hcnt, hle)
+single_bucket_all_eq p b (x ∷ rest) hcnt (suc i) hi =
+    let hle = count_digit_le_len p b rest in
+    let hrest : count_digit p b rest ≡ length rest = grind (hcnt, hle) in
+    single_bucket_all_eq p b rest hrest i (omega only (hi))

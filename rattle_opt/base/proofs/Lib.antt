@@ -1,0 +1,121 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.dsp_core.specs.Lemmas.IntSimdLanes use get_elem_to_get_or
+from Rattle.embree_base.crate.needs use
+    hist_pass_u32_base-loop-x-preserved-goal, hist_pass_u32_base-zero-preserved-goal,
+    hist_pass_u64_base-loop-x-preserved-goal, hist_pass_u64_base-zero-preserved-goal,
+    prefix_sum_base-overflow_add-sum-goal, prefix_sum_base-scan-preserved-goal,
+    scatter_pass_u32_base-loop-x-preserved-goal
+from Rattle.embree_base.specs use count_digit, digit, prefix_sum_buckets
+from Rattle.embree_base.specs.Lemmas use
+    count_digit_le_len, digit_lt_256, digit_mask_eq, hist_inc_step, prefix_scan_helper,
+    sum_upto_mono, sum_upto_step, zero_slot_step
+from native.List use get_or, length, length-set
+from std.List use ◌∷◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic =
+    (auto, with_elements, with_lists, digit_mask_eq, digit_lt_256, count_digit_le_len, sum_upto_mono, sum_upto_step)
+
+pub hist_pass_u32_base-zero-preserved {𝓁} : hist_pass_u32_base-zero-preserved-goal {𝓁}
+hist_pass_u32_base-zero-preserved known =
+    let inv = known.zero.invariant in
+    let hlen : known.zero.j < length known.zero.counts = grind (known.ranges-zero.counts-length, known.zero-test.is, inv.1, known.requires) in
+    (grind (inv.0, known.zero-test.is, known.j.is),
+     length-set known.zero.counts known.zero.j 0 ∙ inv.1,
+     λ k hk. zero_slot_step known.zero.counts known.zero.j k hlen inv.2 (rw known.j.is at hk))
+
+pub hist_pass_u64_base-zero-preserved {𝓁} : hist_pass_u64_base-zero-preserved-goal {𝓁}
+hist_pass_u64_base-zero-preserved known =
+    let inv = known.zero.invariant in
+    let hlen : known.zero.j < length known.zero.counts = grind (known.ranges-zero.counts-length, known.zero-test.is, inv.1, known.requires) in
+    (grind (inv.0, known.zero-test.is, known.j.is),
+     length-set known.zero.counts known.zero.j 0 ∙ inv.1,
+     λ k hk. zero_slot_step known.zero.counts known.zero.j k hlen inv.2 (rw known.j.is at hk))
+
+pub hist_pass_u32_base-loop-x-preserved {𝓁} : hist_pass_u32_base-loop-x-preserved-goal {𝓁}
+hist_pass_u32_base-loop-x-preserved known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d.result < 256 = grind (known.d.is, known.digit_u32.ensures.bnd) in
+    let hlen : known.d.result < length known.loop-x.counts = grind (inv.0, known.requires, hd_lt) in
+    let hv : get_or known.loop-x.counts known.d.result 0 ≡ known.element-counts.value =
+        sym (get_elem_to_get_or known.loop-x.counts known.d.result known.element-counts.value known.element-counts.is) in
+    let hd : known.d.result ≡ digit known.args.p known.in-Some.field-0.now =
+        known.d.is ∙ known.digit_u32.ensures.val in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    (length-set known.loop-x.counts known.d.result (known.element-counts.value + 1) ∙ inv.0,
+     λ b hb.
+       hist_inc_step known.loop-x.counts known.d.result known.element-counts.value known.args.p b known.in-Some.field-0.now known.borrow-next.new hlen hv hd
+       ∙ ap (λ ys. get_or known.loop-x.counts b 0 + count_digit known.args.p b ys) (sym hiter)
+       ∙ inv.1 b hb)
+
+pub hist_pass_u64_base-loop-x-preserved {𝓁} : hist_pass_u64_base-loop-x-preserved-goal {𝓁}
+hist_pass_u64_base-loop-x-preserved known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d.result < 256 = grind (known.d.is, known.digit_u64.ensures.bnd) in
+    let hlen : known.d.result < length known.loop-x.counts = grind (inv.0, known.requires, hd_lt) in
+    let hv : get_or known.loop-x.counts known.d.result 0 ≡ known.element-counts.value =
+        sym (get_elem_to_get_or known.loop-x.counts known.d.result known.element-counts.value known.element-counts.is) in
+    let hd : known.d.result ≡ digit known.args.p known.in-Some.field-0.now =
+        known.d.is ∙ known.digit_u64.ensures.val in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    (length-set known.loop-x.counts known.d.result (known.element-counts.value + 1) ∙ inv.0,
+     λ b hb.
+       hist_inc_step known.loop-x.counts known.d.result known.element-counts.value known.args.p b known.in-Some.field-0.now known.borrow-next.new hlen hv hd
+       ∙ ap (λ ys. get_or known.loop-x.counts b 0 + count_digit known.args.p b ys) (sym hiter)
+       ∙ inv.1 b hb)
+
+pub prefix_sum_base-overflow_add-sum {𝓁} : prefix_sum_base-overflow_add-sum-goal {𝓁}
+prefix_sum_base-overflow_add-sum known =
+    let inv = known.scan.invariant in
+    let hlen_c : known.scan.b < length known.args.counts.now = grind (known.requires, known.scan-test.is) in
+    let hval : get_or known.args.counts.now known.scan.b 0 ≡ known.element-counts.value =
+        sym (get_elem_to_get_or known.args.counts.now known.scan.b known.element-counts.value known.element-counts.is) in
+    let hstep : prefix_sum_buckets known.args.counts.now (known.scan.b + 1)
+                ≡ known.scan.sum + known.element-counts.value =
+        sum_upto_step (λ j. get_or known.args.counts.now j 0) known.scan.b ∙ grind (inv.2, hval) in
+    let hmono : prefix_sum_buckets known.args.counts.now (known.scan.b + 1)
+                ≤ prefix_sum_buckets known.args.counts.now 256 =
+        sum_upto_mono (λ j. get_or known.args.counts.now j 0) (known.scan.b + 1) 256 (omega only (known.scan-test.is)) in
+    omega only (hstep, hmono, known.requires)
+
+pub prefix_sum_base-scan-preserved {𝓁} : prefix_sum_base-scan-preserved-goal {𝓁}
+prefix_sum_base-scan-preserved known =
+    let inv = known.scan.invariant in
+    let hlen_c : known.scan.b < length known.args.counts.now = grind (known.requires, known.scan-test.is) in
+    let hlen_o : known.scan.b < length known.scan.offsets = grind (known.requires, inv.1, known.scan-test.is) in
+    let hval : get_or known.args.counts.now known.scan.b 0 ≡ known.element-counts.value =
+        sym (get_elem_to_get_or known.args.counts.now known.scan.b known.element-counts.value known.element-counts.is) in
+    let hsum_next : known.sum.result ≡ prefix_sum_buckets known.args.counts.now known.b.result =
+        known.sum.is
+        ∙ grind (inv.2, hval)
+        ∙ sym (sum_upto_step (λ j. get_or known.args.counts.now j 0) known.scan.b)
+        ∙ ap (prefix_sum_buckets known.args.counts.now) (sym known.b.is) in
+    (grind (inv.0, known.scan-test.is, known.b.is),
+     length-set known.scan.offsets known.scan.b known.scan.sum ∙ inv.1,
+     hsum_next,
+     λ k hk. prefix_scan_helper known.args.counts.now known.scan.offsets known.scan.b k known.scan.sum hlen_o inv.2 inv.3 (rw known.b.is at hk))
+
+pub scatter_pass_u32_base-loop-x-preserved {𝓁} : scatter_pass_u32_base-loop-x-preserved-goal {𝓁}
+scatter_pass_u32_base-loop-x-preserved known =
+    let inv = known.loop-x.invariant in
+    let hd_lt : known.d.result < 256 = grind (known.d.is, known.digit_u32.ensures.bnd) in
+    let hlen_o : known.d.result < length known.loop-x.offsets = grind (inv.1, known.requires, hd_lt) in
+    let hv : get_or known.loop-x.offsets known.d.result 0 ≡ known.element-offsets.value =
+        sym (get_elem_to_get_or known.loop-x.offsets known.d.result known.element-offsets.value known.element-offsets.is) in
+    let hd : known.d.result ≡ digit known.args.p known.in-Some.field-0.now =
+        known.d.is ∙ known.digit_u32.ensures.val in
+    let hiter : known.loop-x.x-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+        grind (known.next.ensures.value, known.in-Some.is) in
+    (length-set known.loop-x.dst known.pos.result known.in-Some.field-0.now ∙ inv.0,
+     length-set known.loop-x.offsets known.d.result (known.element-offsets.value + 1) ∙ inv.1,
+     λ b hb.
+       hist_inc_step known.loop-x.offsets known.d.result known.element-offsets.value known.args.p b known.in-Some.field-0.now known.borrow-next.new hlen_o hv hd
+       ∙ ap (λ ys. get_or known.loop-x.offsets b 0 + count_digit known.args.p b ys) (sym hiter)
+       ∙ inv.2 b hb)

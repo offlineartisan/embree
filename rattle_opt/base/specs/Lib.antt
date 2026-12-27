@@ -1,0 +1,47 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Regime A exact integer specifications for Embree ParallelRadixSort kernels.
+-- Re-exports shared primitives (`sum_upto`, `U32_MOD`) from `@rattle_dsp_proofs//dsp_core`.
+
+pub mod Lemmas
+
+pub from Rattle.dsp_core.specs.BlockQuant use sum_upto
+pub from Rattle.dsp_core.specs.Lanes use U32_MOD
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+
+-- 8-bit radix digit extracted at byte pass `p` (`p < 4` for u32, `p < 8` for u64).
+abbrev pub digit : ℕ → ℕ → ℕ
+digit p x = (x / 2 ^ (p * 8)) % 256
+
+-- Exact bucket count for digit value `b` at byte pass `p` across a list of keys.
+abbrev pub count_digit : ℕ → ℕ → List ℕ → ℕ
+count_digit _ _ [] = 0
+count_digit p b (x ∷ rest) = cond (eqb (digit p x) b) 1 0 + count_digit p b rest
+
+-- Exclusive prefix sum over bucket counts `0..b`.
+abbrev pub prefix_sum_buckets : List ℕ → ℕ → ℕ
+prefix_sum_buckets counts b = sum_upto (λ j. get_or counts j 0) b
+
+-- Active (non-skipped) pass counter for 4-pass u32 radix sort.
+abbrev pub bool_to_nat : Bool → ℕ
+bool_to_nat false = 0
+bool_to_nat true = 1
+
+abbrev pub active_count4 : Bool → Bool → Bool → Bool → ℕ
+active_count4 s0 s1 s2 s3 =
+    bool_to_nat (not s0) + bool_to_nat (not s1) + bool_to_nat (not s2) + bool_to_nat (not s3)
+
+abbrev pub needs_copy4 : Bool → Bool → Bool → Bool → Bool
+needs_copy4 s0 s1 s2 s3 = eqb (active_count4 s0 s1 s2 s3 % 2) 1
+
+-- Active (non-skipped) pass counter for 8-pass u64 radix sort.
+abbrev pub active_count8 : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+active_count8 s0 s1 s2 s3 s4 s5 s6 s7 =
+    active_count4 s0 s1 s2 s3 + active_count4 s4 s5 s6 s7
+
+abbrev pub needs_copy8 : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool
+needs_copy8 s0 s1 s2 s3 s4 s5 s6 s7 = eqb (active_count8 s0 s1 s2 s3 s4 s5 s6 s7 % 2) 1

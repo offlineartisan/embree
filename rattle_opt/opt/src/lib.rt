@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! Optimized Regime A kernels modeling our Embree `ParallelRadixSort` patch:
+//! - Single-pass fused 4-byte (`uint32_t`) histogram ≡ 4 calls to `hist_pass_u32_base`
+//! - Single-pass fused 8-byte (`uint64_t`) histogram ≡ 8 calls to `hist_pass_u64_base`
+//! - Fused exclusive prefix sum + single-bucket skip detection
+//! - Odd-pass ping-pong buffer parity check (guaranteeing final output in `src`)
+
+use embree_base::{digit_u32, digit_u64};
+
+ghost { from native.List use get_or };
+
+/// Single-pass fused 4-byte histogram for `uint32_t` keys.
+/// Computes all 4 × 256 = 1024 bucket counts in a single scan over `src`.
+pub fn hist_fused_u32_opt(src: &[u32], counts: &mut [u32])
+    requires { length src.now < 4294967296 × 1024 ≤ length counts.old }
+    ensures same_len { length counts.new ≡ length counts.old }
+    ensures hist {
+        (p : ℕ) → p < 4 → (b : ℕ) → b < 256 →
+            get_or counts.new (p * 256 + b) 0 ≡ specs.count_digit p b src.now
+    }
+{
+    let mut j: usize = 0;
+    'zero: while j < 1024 {
+        counts[j] = 0;
+        j += 1;
+    }
+    for &x in src {
+        let d0 = digit_u32(x, 0) as usize;
+        let d1 = digit_u32(x, 1) as usize;
+        let d2 = digit_u32(x, 2) as usize;
+        let d3 = digit_u32(x, 3) as usize;
+        let c0 = counts[d0];
+        let c1 = counts[256 + d1];
+        let c2 = counts[512 + d2];
+        let c3 = counts[768 + d3];
+        counts[d0] = c0 + 1;
+        counts[256 + d1] = c1 + 1;
+        counts[512 + d2] = c2 + 1;
+        counts[768 + d3] = c3 + 1;
+    }
+}
+
+/// Single-pass fused 8-byte histogram for `uint64_t` keys.
+/// Computes all 8 × 256 = 2048 bucket counts in a single scan over `src`.
+pub fn hist_fused_u64_opt(src: &[u64], counts: &mut [u32])
+    requires { length src.now < 4294967296 × 2048 ≤ length counts.old }
+    ensures same_len { length counts.new ≡ length counts.old }
+    ensures hist {
+        (p : ℕ) → p < 8 → (b : ℕ) → b < 256 →
+            get_or counts.new (p * 256 + b) 0 ≡ specs.count_digit p b src.now
+    }
+{
+    let mut j: usize = 0;
+    'zero: while j < 2048 {
+        counts[j] = 0;
+        j += 1;
+    }
+    for &x in src {
+        let d0 = digit_u64(x, 0) as usize;
+        let d1 = digit_u64(x, 1) as usize;
+        let d2 = digit_u64(x, 2) as usize;
+        let d3 = digit_u64(x, 3) as usize;
+        let d4 = digit_u64(x, 4) as usize;
+        let d5 = digit_u64(x, 5) as usize;
+        let d6 = digit_u64(x, 6) as usize;
+        let d7 = digit_u64(x, 7) as usize;
+        let c0 = counts[d0];
+        let c1 = counts[256 + d1];
+        let c2 = counts[512 + d2];
+        let c3 = counts[768 + d3];
+        let c4 = counts[1024 + d4];
+        let c5 = counts[1280 + d5];
+        let c6 = counts[1536 + d6];
+        let c7 = counts[1792 + d7];
+        counts[d0] = c0 + 1;
+        counts[256 + d1] = c1 + 1;
+        counts[512 + d2] = c2 + 1;
+        counts[768 + d3] = c3 + 1;
+        counts[1024 + d4] = c4 + 1;
+        counts[1280 + d5] = c5 + 1;
+        counts[1536 + d6] = c6 + 1;
+        counts[1792 + d7] = c7 + 1;
+    }
+}
+
+/// Exclusive prefix sum over 256 bucket counts with single-bucket skip detection.
+pub fn prefix_skip_opt(counts: &[u32], offsets: &mut [u32], n: u32) -> bool
+    requires {
+        256 ≤ length counts.now
+        × 256 ≤ length offsets.old
+        × specs.prefix_sum_buckets counts.now 256 < 4294967296
+    }
+    ensures same_len { length offsets.new ≡ length offsets.old }
+    ensures off {
+        (b : ℕ) → b < 256 → get_or offsets.new b 0 ≡ specs.prefix_sum_buckets counts.now b
+    }
+    ensures skip_sound {
+        result ≡ true → (b : ℕ) × (b < 256) × (get_or counts.now b 0 ≡ n)
+    }
+{
+    let mut sum: u32 = 0;
+    let mut skip: bool = false;
+    let mut b: usize = 0;
+    'scan: while b < 256 {
+        let c = counts[b];
+        offsets[b] = sum;
+        sum = sum + c;
+        if c == n {
+            skip = true;
+        }
+        b += 1;
+    }
+    skip
+}
+
+/// Returns `true` iff an odd number of the 4 u32 passes are active (so `tmp -> src` copy is needed).
+#[inline(always)]
+pub fn needs_copy_u32_opt(s0: bool, s1: bool, s2: bool, s3: bool) -> bool
+    ensures { result ≡ specs.needs_copy4 s0 s1 s2 s3 }
+{
+    let mut active: u32 = 0;
+    if !s0 { active += 1; }
+    if !s1 { active += 1; }
+    if !s2 { active += 1; }
+    if !s3 { active += 1; }
+    (active & 1) == 1
+}
+
+/// Returns `true` iff an odd number of the 8 u64 passes are active (so `tmp -> src` copy is needed).
+#[inline(always)]
+pub fn needs_copy_u64_opt(
+    s0: bool, s1: bool, s2: bool, s3: bool,
+    s4: bool, s5: bool, s6: bool, s7: bool,
+) -> bool
+    ensures { result ≡ specs.needs_copy8 s0 s1 s2 s3 s4 s5 s6 s7 }
+{
+    let mut active: u32 = 0;
+    if !s0 { active += 1; }
+    if !s1 { active += 1; }
+    if !s2 { active += 1; }
+    if !s3 { active += 1; }
+    if !s4 { active += 1; }
+    if !s5 { active += 1; }
+    if !s6 { active += 1; }
+    if !s7 { active += 1; }
+    (active & 1) == 1
+}
+
+#[test]
+fn test_opt_fused_hist_skip_and_parity() {
+    assert!(needs_copy_u32_opt(false, true, true, true));
+    assert!(!needs_copy_u32_opt(false, false, true, true));
+    assert!(!needs_copy_u32_opt(true, true, true, true));
+    assert!(needs_copy_u32_opt(false, false, false, true));
+    assert!(!needs_copy_u32_opt(false, false, false, false));
+    assert!(!needs_copy_u64_opt(true, true, true, true, true, true, true, true));
+    assert!(needs_copy_u64_opt(false, false, false, true, true, true, true, true));
+    assert!(!needs_copy_u64_opt(false, false, false, false, true, true, true, true));
+}
